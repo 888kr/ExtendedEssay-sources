@@ -1,0 +1,252 @@
+
+"""
+Grover's algorithm (Qiskit) with a SHA-256-based oracle.
+- Simulates Grover for n_bits in {16, 20, 24}
+- Domain size N = 2^k with configurable k (default k=12 for speed)
+- Oracle marks states whose SHA256(x) has first n_bits equal to a trial-defined prefix
+- Guarantees M>=1 by deriving the target prefix from a random in-domain x0
+- Records: qubits, gate counts, depths (logical + transpiled), success probabilities, runtime
+"""
+
+import math
+import time
+import csv
+import os
+import random
+import hashlib
+from typing import List, Dict, Tuple
+
+import numpy as np
+
+from qiskit import QuantumCircuit, QuantumRegister, ClassicalRegister, transpile
+from qiskit.quantum_info import Statevector
+from qiskit.circuit.library import MCXGate
+from qiskit_aer import AerSimulator
+
+# -------------------------
+# Config
+# -------------------------
+N_BITS_LIST = [16, 20, 24]   # as requested
+K_QUBITS    = 12             # N = 2^K_QUBITS (keep small for fast sims; e.g., 12 -> 4096 states)
+N_TRIALS    = 5
+SEED        = 42
+CSV_PATH    = "grover_qiskit_sha256_results.csv"
+
+BASIS_GATES = ["u3", "cx"]   # for transpilation-level metrics (edit for different targets)
+OPT_LEVEL   = 1              # modest to keep structure readable
+
+# -------------------------
+# Utilities
+# -------------------------
+def int_to_min_bytes(x: int) -> bytes:
+    if x == 0:
+        return b"\x00"
+    return x.to_bytes((x.bit_length() + 7) // 8, "big")
+
+def sha256_first_n_bits(x: int, n_bits: int) -> int:
+    """Return the first n_bits of SHA-256(x) as an integer."""
+    h = hashlib.sha256(int_to_min_bytes(x)).digest()
+    n_bytes = (n_bits + 7) // 8
+    v = int.from_bytes(h[:n_bytes], "big")
+    extra = n_bytes * 8 - n_bits
+    if extra > 0:
+        v >>= extra
+    return v
+
+def collect_marked_indices(N: int, n_bits: int, target_prefix: int) -> List[int]:
+    marked = []
+    for x in range(N):
+        if sha256_first_n_bits(x, n_bits) == target_prefix:
+            marked.append(x)
+    return marked
+
+# -------------------------
+# Oracle + Diffusion
+# -------------------------
+def diagonal_oracle(qr: QuantumRegister, marked: List[int], N: int) -> QuantumCircuit:
+    """
+    Build a phase oracle that multiplies |x> by -1 iff x is marked.
+    Implemented as a diagonal unitary: phases are -1 for marked, +1 otherwise.
+    This is a compact, faithful logical model for simulation and gate counting.
+    """
+    from qiskit.circuit.library import Diagonal
+    phases = np.ones(N, dtype=complex)
+    phases[marked] = -1.0
+    oracle = QuantumCircuit(qr, name="Oracle")
+    oracle.append(Diagonal(phases.tolist()), qr[:])
+    return oracle
+
+def diffusion_operator(qr: QuantumRegister) -> QuantumCircuit:
+    """
+    Standard inversion-about-the-mean (Grover diffuser) on n qubits.
+    """
+    n = len(qr)
+    qc = QuantumCircuit(qr, name="Diffusion")
+    qc.h(qr)
+    qc.x(qr)
+    # Multi-controlled Z using an MCX with H on target to turn into CZ
+    qc.h(qr[-1])
+    if n == 1:
+        qc.z(qr[0])
+    else:
+        qc.mcx(qr[:-1], qr[-1])
+    qc.h(qr[-1])
+    qc.x(qr)
+    qc.h(qr)
+    return qc
+
+def grover_circuit(n_qubits: int, marked: List[int]) -> Tuple[QuantumCircuit, int]:
+    """
+    Build a full Grover circuit with r optimal iterations for the given marked set.
+    Returns (circuit_without_measure, r).
+    """
+    N = 1 << n_qubits
+    M = max(1, len(marked))
+    r = int(math.floor((math.pi/4.0) * math.sqrt(N / M)))
+
+    qr = QuantumRegister(n_qubits, "q")
+    qc = QuantumCircuit(qr, name="Grover")
+
+    # Initialize to uniform superposition
+    qc.h(qr)
+
+    # One Grover iterate = Oracle then Diffusion
+    oracle = diagonal_oracle(qr, marked, N)
+    diffuser = diffusion_operator(qr)
+
+    for _ in range(r):
+        qc.append(oracle.to_instruction(), qr[:])
+        qc.append(diffuser.to_instruction(), qr[:])
+
+    return qc, r
+
+# -------------------------
+# Experiment
+# -------------------------
+def run_trial(n_bits: int, k_qubits: int, rng: random.Random, shots: int = 2000) -> Dict:
+    N = 1 << k_qubits
+
+    # Choose x0 to define a guaranteed-in-domain target prefix
+    x0 = rng.randrange(N)
+    target_prefix = sha256_first_n_bits(x0, n_bits)
+    marked = collect_marked_indices(N, n_bits, target_prefix)
+    M = len(marked)
+
+    # Build Grover circuit
+    t0 = time.perf_counter()
+    logical_qc, r = grover_circuit(k_qubits, marked)
+
+    # Logical metrics (pre-transpile)
+    logical_depth = logical_qc.depth()
+    logical_counts = dict(logical_qc.count_ops())
+    qubits_used = logical_qc.num_qubits
+
+    # Statevector success probability over marked subspace
+    sv = Statevector.from_label("0" * k_qubits)
+    sv = sv.evolve(logical_qc)
+    probs = sv.probabilities_dict()
+
+    success_prob = 0.0
+    for x in marked:
+        bitstring = format(x, f"0{k_qubits}b")
+        success_prob += probs.get(bitstring, 0.0)
+    # Normalize tiny drift
+    success_prob = float(success_prob)
+
+    # Empirical sampling with Aer
+    sim = AerSimulator(method="automatic")
+    meas_qc = logical_qc.copy()
+    cr = ClassicalRegister(k_qubits, "c")
+    meas_qc.add_register(cr)
+    meas_qc.measure(meas_qc.qubits, cr)
+
+    t1 = time.perf_counter()
+    compiled = transpile(meas_qc, sim, optimization_level=OPT_LEVEL)
+    t2 = time.perf_counter()
+    job = sim.run(compiled, shots=shots)
+    result = job.result()
+    counts = result.get_counts()
+
+    hits = 0
+    for b, c in counts.items():
+        x = int(b.replace(" ", "")[::-1], 2)  # Qiskit endianness fix if needed; safer approach below:
+        # Simpler + robust approach (Qiskit returns msb->lsb string):
+        x = int(b, 2)
+        if x in marked:
+            hits += c
+    empirical_p = hits / shots
+
+    # Transpiled metrics (basis-level) for reporting
+    basis_compiled = transpile(logical_qc, basis_gates=BASIS_GATES, optimization_level=OPT_LEVEL)
+    transpiled_depth = basis_compiled.depth()
+    transpiled_counts = dict(basis_compiled.count_ops())
+
+    elapsed = time.perf_counter() - t0
+    build_and_transpile_sec = (t2 - t0)
+
+    return {
+        "n_bits": n_bits,
+        "k_qubits": k_qubits,
+        "N": N,
+        "M_marked": M,
+        "optimal_iterations_r": r,
+        "success_prob_theoretical": round(success_prob, 6),
+        "empirical_success_prob": round(empirical_p, 6),
+        "shots": shots,
+        "qubits_used": qubits_used,
+        "logical_depth": logical_depth,
+        "logical_gate_counts": logical_counts,
+        "transpiled_depth": transpiled_depth,
+        "transpiled_gate_counts": transpiled_counts,
+        "runtime_sec_total": round(elapsed, 6),
+        "runtime_sec_build_and_transpile": round(build_and_transpile_sec, 6),
+        "target_prefix_bits": target_prefix,
+    }
+
+def run_experiments() -> List[Dict]:
+    rng = random.Random(SEED)
+    rows = []
+    for n_bits in N_BITS_LIST:
+        for _ in range(N_TRIALS):
+            row = run_trial(n_bits, K_QUBITS, rng, shots=2000)
+            # Console summary
+            print(
+                f"[n={row['n_bits']} | N=2^{row['k_qubits']} | M={row['M_marked']}] "
+                f"r={row['optimal_iterations_r']} "
+                f"P_th≈{row['success_prob_theoretical']:.3f} "
+                f"P_emp≈{row['empirical_success_prob']:.3f} "
+                f"depth(log/trans)={row['logical_depth']}/{row['transpiled_depth']} "
+                f"time={row['runtime_sec_total']:.2f}s"
+            )
+            rows.append(row)
+    return rows
+
+def flatten_row(row: Dict) -> Dict:
+    """Flatten nested dict fields for clean CSV columns."""
+    flat = dict(row)
+    # Expand gate counts dicts into stable columns
+    for prefix, d in [("logical", row["logical_gate_counts"]),
+                      ("transpiled", row["transpiled_gate_counts"])]:
+        for gate, cnt in d.items():
+            flat[f"{prefix}_gate_{gate}"] = cnt
+    # Remove nested dicts
+    flat.pop("logical_gate_counts", None)
+    flat.pop("transpiled_gate_counts", None)
+    return flat
+
+def save_csv(rows: List[Dict], path: str):
+    if not rows:
+        return
+    flat_rows = [flatten_row(r) for r in rows]
+    # Stabilize header order
+    keys = sorted({k for r in flat_rows for k in r.keys()})
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=keys)
+        w.writeheader()
+        for r in flat_rows:
+            w.writerow(r)
+    print(f"\nSaved {len(rows)} rows to {path}")
+
+if __name__ == "__main__":
+    rows = run_experiments()
+    save_csv(rows, CSV_PATH)
